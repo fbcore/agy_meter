@@ -1,6 +1,6 @@
-# MIT License
+MIT License
 
-Copyright (c) 2026 조민성 (agy_meter)
+Copyright (c) 2026 fbcore
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
