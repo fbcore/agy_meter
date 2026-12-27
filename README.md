@@ -10,6 +10,10 @@
 
 It connects to `agy` through a **single persistent `agy acp` process**, records usage locally in SQLite, separates curves per account when you switch profiles, scales **Pro (100%) / Ultra 5x (500%) / Ultra 20x (2000%)** onto a unified axis, and visualizes your **5-hour limit band** alongside weekly remaining quota.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="agy_meter Windows desktop widget" width="560" />
+</p>
+
 ---
 
 ## Key Features

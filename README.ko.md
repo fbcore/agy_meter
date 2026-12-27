@@ -10,6 +10,10 @@
 
 매 폴링마다 새 CLI 프로세스를 띄우는 대신 **단일 상주 `agy acp` 프로세스**를 재사용해 로컬 SQLite에 사용량을 기록하며, 계정 전환 시 계열을 분리해 표시하고 **Pro(100%) / Ultra 5x(500%) / Ultra 20x(2000%)** 를 통합 축과 **5시간 한도 하이라이트 밴드**로 직관적으로 보여줍니다.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="agy_meter Windows desktop widget" width="560" />
+</p>
+
 ---
 
 ## 주요 기능
