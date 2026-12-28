@@ -8,17 +8,21 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::analytics::burn_rate::{
-    build_account_series, build_five_hour_bands, detect_reset_event, detect_usable_recovery,
-    estimate_burn_rate, DEFAULT_EARLY_RESET_TOLERANCE_SEC, DEFAULT_MIN_RESET_JUMP_RAW_PCT,
+    build_account_series, build_five_hour_bands, compute_active_burn_stats, detect_reset_event,
+    detect_usable_recovery, estimate_burn_rate, ActiveBurnStats, DEFAULT_EARLY_RESET_TOLERANCE_SEC,
+    DEFAULT_MIN_RESET_JUMP_RAW_PCT,
 };
 use crate::autostart::sync_windows_autostart_if_enabled;
 use crate::cli::account_watcher::{query_cli_login_email, AccountWatcher};
 use crate::cli::acp_client::{
     fetch_usage_json_once, run_account_switch_flow, PersistentAcpClient,
 };
-use crate::cli::warmup_manager::{process_poll_warmups, run_warmup_for_group};
+use crate::cli::warmup_manager::{
+    compute_reset_optimization_plan, process_poll_warmups, run_warmup_for_group,
+    ResetOptimizationPlan,
+};
 use crate::config::{AppConfig, GROUP_CLAUDE, GROUP_GEMINI};
-use crate::i18n::{format_duration_loc, set_language, tr, tr_fmt};
+use crate::i18n::{format_absolute_time, format_duration_loc, set_language, tr, tr_fmt};
 use crate::notify::show_notification;
 use crate::storage::db::UsageDatabase;
 use crate::storage::models::{
@@ -26,6 +30,7 @@ use crate::storage::models::{
     BurnRateEstimate, FiveHourBandSegment, ResetEvent, UsageSnapshot, UsableRecoveryEvent,
     WarmupRecord,
 };
+use crate::ui::tray::TrayHandle;
 
 #[derive(Debug, Clone)]
 pub struct ViewSnapshot {
@@ -39,6 +44,8 @@ pub struct ViewSnapshot {
     pub early_reset_total: i64,
     pub latest_early_reset: Option<ResetEvent>,
     pub last_warmup: Option<WarmupRecord>,
+    pub burn_stats_by_group: BTreeMap<String, Option<ActiveBurnStats>>,
+    pub optimization_plan: Option<ResetOptimizationPlan>,
     pub t_min: f64,
     pub t_max: f64,
     pub acp_pid: Option<u32>,
@@ -92,6 +99,20 @@ fn range_seconds(key: &str) -> Option<f64> {
     }
 }
 
+fn compute_group_burn_stats(
+    db: &UsageDatabase,
+    account_email: &str,
+    now_ts: f64,
+) -> BTreeMap<String, Option<ActiveBurnStats>> {
+    let since_ts = now_ts - 14.0 * 24.0 * 3600.0;
+    let mut map = BTreeMap::new();
+    for g in [GROUP_GEMINI, GROUP_CLAUDE] {
+        let samples = db.get_recent_samples_for_bucket(account_email, g, "5h", since_ts);
+        map.insert(g.to_string(), compute_active_burn_stats(&samples));
+    }
+    map
+}
+
 fn format_scaled_pct(raw_pct: f64, scale_factor: f64) -> String {
     let val = raw_pct * scale_factor;
     if (val - val.round()).abs() < 0.05 {
@@ -99,6 +120,52 @@ fn format_scaled_pct(raw_pct: f64, scale_factor: f64) -> String {
     } else {
         format!("{val:.1}%")
     }
+}
+
+pub fn format_tray_status_from_view(
+    vs: &ViewSnapshot,
+    selected_group: &str,
+) -> (Option<f64>, String, String, bool) {
+    let scale = vs.account.effective_scale();
+    let b5 = vs
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.find_bucket(selected_group, "5h"));
+    let bw = vs
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.find_bucket(selected_group, "weekly"));
+    let raw5 = b5.map(|b| b.raw_remaining_pct);
+    let dis5 = b5.is_some_and(|b| b.disabled);
+    let t5 = if dis5 {
+        tr("disabled").to_string()
+    } else {
+        raw5.map(|p| format_scaled_pct(p, scale))
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let tw = match bw {
+        Some(b) if b.disabled => tr("disabled").to_string(),
+        Some(b) => format_scaled_pct(b.raw_remaining_pct, scale),
+        None => "—".to_string(),
+    };
+    let mut tooltip = format!(
+        "agy_meter · {} ({})\n{}: {t5} | {}: {tw}",
+        vs.account.email,
+        vs.account.tier_display(),
+        tr("window_5h"),
+        tr("window_weekly"),
+    );
+    if let Some(b) = b5 {
+        if !b.disabled {
+            if let Some(rt) = b.reset_ts {
+                tooltip.push_str(&format!(
+                    "\n5h: {}",
+                    format_absolute_time(rt, vs.now_ts, true, None)
+                ));
+            }
+        }
+    }
+    (raw5, vs.account.color_hex.clone(), tooltip, dis5)
 }
 
 pub fn build_view_snapshot(
@@ -234,6 +301,14 @@ pub fn build_view_snapshot(
         .into_iter()
         .next();
     let last_warmup = db.get_last_warmup_event(&fresh_acct.email, sel_group);
+    let burn_stats_by_group = compute_group_burn_stats(db, &fresh_acct.email, now_ts);
+    let sel_stats = burn_stats_by_group.get(sel_group).cloned().flatten();
+    let optimization_plan = Some(compute_reset_optimization_plan(
+        config,
+        now_ts,
+        sel_stats,
+        b5.and_then(|b| b.reset_ts),
+    ));
 
     ViewSnapshot {
         account: fresh_acct,
@@ -246,6 +321,8 @@ pub fn build_view_snapshot(
         early_reset_total: early_total,
         latest_early_reset: latest_early,
         last_warmup,
+        burn_stats_by_group,
+        optimization_plan,
         t_min,
         t_max,
         acp_pid,
@@ -266,10 +343,19 @@ struct ControllerState {
     logged_out: bool,
     status_text: String,
     ui_tx: Sender<UiUpdate>,
+    tray: Option<TrayHandle>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl ControllerState {
+    fn update_tray_from_view(&self, vs: &ViewSnapshot) {
+        if let Some(ref tray) = self.tray {
+            let (raw5, color, tooltip, dis5) =
+                format_tray_status_from_view(vs, &self.config.selected_group);
+            tray.update_status(raw5, &color, &tooltip, dis5);
+        }
+    }
+
     fn emit(&self, update: UiUpdate) {
         if let UiUpdate::Toast { ref title, ref body } = update {
             show_notification(title, body);
@@ -296,6 +382,7 @@ impl ControllerState {
             &self.status_text,
         );
         self.active_account = Some(vs.account.clone());
+        self.update_tray_from_view(&vs);
         self.emit(UiUpdate::ViewState(Box::new(vs)));
     }
 
@@ -322,6 +409,11 @@ impl ControllerState {
             self.latest_snapshot = None;
             None
         };
+        if let Some(ref vs) = cached_view {
+            self.update_tray_from_view(vs);
+        } else if let Some(ref tray) = self.tray {
+            tray.update_status(None, "#5B8DEF", &format!("agy_meter — {msg}"), true);
+        }
         self.emit(UiUpdate::Switching {
             account_email: new_email.to_string(),
             cached_view,
@@ -333,6 +425,9 @@ impl ControllerState {
         self.logged_out = true;
         let msg = tr("login_required").to_string();
         self.status_text = msg.clone();
+        if let Some(ref tray) = self.tray {
+            tray.update_status(None, "#D15B5B", &format!("agy_meter — {msg}"), true);
+        }
         self.emit(UiUpdate::LoggedOut { message: msg });
     }
 
@@ -682,6 +777,7 @@ impl ControllerState {
         let _ = self.db.save_snapshot(&snapshot);
 
         if !use_json {
+            let burn_stats_by_group = compute_group_burn_stats(&self.db, &acct.email, now_ts);
             let warmups = process_poll_warmups(
                 &self.db,
                 &mut self.acp,
@@ -690,6 +786,7 @@ impl ControllerState {
                 &prev_5h_resets,
                 &detected_resets,
                 &self.config,
+                &burn_stats_by_group,
                 now_ts,
             );
             for rec in warmups {
@@ -725,6 +822,7 @@ pub fn spawn_controller(
     db: Arc<UsageDatabase>,
     cmd_rx: Receiver<BackendCmd>,
     ui_tx: Sender<UiUpdate>,
+    tray: Option<TrayHandle>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
@@ -748,6 +846,7 @@ pub fn spawn_controller(
                 logged_out: false,
                 status_text: tr("connecting").to_string(),
                 ui_tx,
+                tray,
                 repaint,
             };
 

@@ -1,6 +1,7 @@
 //! Main frameless desktop widget built with eframe / egui.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -13,7 +14,7 @@ use egui::{
 use crate::cli::warmup_manager::describe_warmup_preview;
 use crate::config::{AppConfig, WindowGeometry, GROUP_CLAUDE, GROUP_GEMINI};
 use crate::controller::{BackendCmd, UiUpdate, ViewSnapshot};
-use crate::i18n::{format_absolute_time, format_duration_loc, format_reset_label, local_datetime, set_language, tr, tr_fmt};
+use crate::i18n::{format_duration_loc, format_reset_label, local_datetime, set_language, tr, tr_fmt};
 use crate::single_instance::SingleInstanceGuard;
 use crate::storage::db::UsageDatabase;
 use crate::storage::models::{format_duration_compact, short_account_label};
@@ -25,7 +26,7 @@ use crate::ui::theme::{
     install_windows_fonts, quota_color, series_color_for_theme, with_alpha, IconKind,
     ThemePalette,
 };
-use crate::ui::tray::{MeterTray, TrayAction};
+use crate::ui::tray::{hide_win32_window, show_win32_window, TrayAction, TrayHandle};
 
 pub const EXPANDED_DEFAULT_W: f32 = 460.0;
 pub const EXPANDED_DEFAULT_H: f32 = 475.0;
@@ -39,7 +40,9 @@ pub struct MeterApp {
     cmd_tx: Sender<BackendCmd>,
     ui_rx: Receiver<UiUpdate>,
     wake_rx: Receiver<()>,
-    tray: Option<MeterTray>,
+    tray_rx: Receiver<TrayAction>,
+    tray: Option<TrayHandle>,
+    main_hwnd: Arc<AtomicIsize>,
     controller_handle: Option<JoinHandle<()>>,
     _instance_guard: SingleInstanceGuard,
 
@@ -66,7 +69,9 @@ impl MeterApp {
         cmd_tx: Sender<BackendCmd>,
         ui_rx: Receiver<UiUpdate>,
         wake_rx: Receiver<()>,
-        tray: Option<MeterTray>,
+        tray_rx: Receiver<TrayAction>,
+        tray: Option<TrayHandle>,
+        main_hwnd: Arc<AtomicIsize>,
         controller_handle: JoinHandle<()>,
         instance_guard: SingleInstanceGuard,
     ) -> Self {
@@ -89,7 +94,9 @@ impl MeterApp {
             cmd_tx,
             ui_rx,
             wake_rx,
+            tray_rx,
             tray,
+            main_hwnd,
             controller_handle: Some(controller_handle),
             _instance_guard: instance_guard,
             view: None,
@@ -109,14 +116,24 @@ impl MeterApp {
 
     fn show_window(&mut self, ctx: &Context) {
         self.window_visible = true;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        let hwnd = self.main_hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            show_win32_window(hwnd);
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         ctx.request_repaint();
     }
 
     fn hide_window(&mut self, ctx: &Context) {
         self.window_visible = false;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        let hwnd = self.main_hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            hide_win32_window(hwnd);
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
     }
 
     fn set_compact_mode(&mut self, ctx: &Context, compact: bool) {
@@ -159,8 +176,13 @@ impl MeterApp {
 
     fn open_settings(&mut self, tab: usize, early_only: bool) {
         let snap = self.view.as_ref().and_then(|v| v.snapshot.clone());
+        let burn_stats = self
+            .view
+            .as_ref()
+            .map(|v| v.burn_stats_by_group.clone())
+            .unwrap_or_default();
         self.settings
-            .open_with(&self.config, &self.db, tab, early_only, snap);
+            .open_with(&self.config, &self.db, tab, early_only, snap, burn_stats);
     }
 
     fn quit(&mut self, ctx: &Context) {
@@ -170,7 +192,9 @@ impl MeterApp {
             let _ = h.join();
         }
         self.db.flush();
-        self.tray.take();
+        if let Some(t) = self.tray.take() {
+            t.shutdown();
+        }
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
@@ -185,21 +209,12 @@ impl MeterApp {
                     self.logged_out_msg = None;
                     self.connected = vs.connected;
                     self.status_text = vs.status_text.clone();
-                    self.update_tray_from_view(&vs);
                     self.view = Some(*vs);
                 }
                 UiUpdate::LoggedOut { message } => {
                     self.connected = false;
                     self.logged_out_msg = Some(message.clone());
-                    self.status_text = message.clone();
-                    if let Some(tray) = self.tray.as_mut() {
-                        tray.update_status(
-                            None,
-                            "#D15B5B",
-                            &format!("agy_meter — {message}"),
-                            true,
-                        );
-                    }
+                    self.status_text = message;
                 }
                 UiUpdate::Switching {
                     account_email: _,
@@ -209,7 +224,6 @@ impl MeterApp {
                     self.connected = false;
                     if let Some(vs) = cached_view {
                         self.status_text = vs.status_text.clone();
-                        self.update_tray_from_view(&vs);
                         self.view = Some(*vs);
                     }
                 }
@@ -228,19 +242,11 @@ impl MeterApp {
             }
         }
 
-        let actions: Vec<TrayAction> = self
-            .tray
-            .as_ref()
-            .map(|t| t.rx.try_iter().collect())
-            .unwrap_or_default();
+        let actions: Vec<TrayAction> = self.tray_rx.try_iter().collect();
         for a in actions {
             match a {
                 TrayAction::ToggleWindow => {
-                    if self.window_visible {
-                        self.hide_window(ctx);
-                    } else {
-                        self.show_window(ctx);
-                    }
+                    self.show_window(ctx);
                 }
                 TrayAction::ToggleCompact => {
                     self.set_compact_mode(ctx, !self.config.compact_mode);
@@ -273,50 +279,6 @@ impl MeterApp {
                 TrayAction::Quit => self.quit(ctx),
             }
         }
-    }
-
-    fn update_tray_from_view(&mut self, vs: &ViewSnapshot) {
-        let Some(tray) = self.tray.as_mut() else {
-            return;
-        };
-        let scale = vs.account.effective_scale();
-        let sel_group = self.config.selected_group.as_str();
-        let b5 = vs.snapshot.as_ref().and_then(|s| s.find_bucket(sel_group, "5h"));
-        let bw = vs
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.find_bucket(sel_group, "weekly"));
-        let raw5 = b5.map(|b| b.raw_remaining_pct);
-        let dis5 = b5.is_some_and(|b| b.disabled);
-        let t5 = if dis5 {
-            tr("disabled").to_string()
-        } else {
-            raw5.map(|p| format_scaled_pct(p, scale))
-                .unwrap_or_else(|| "—".to_string())
-        };
-        let tw = match bw {
-            Some(b) if b.disabled => tr("disabled").to_string(),
-            Some(b) => format_scaled_pct(b.raw_remaining_pct, scale),
-            None => "—".to_string(),
-        };
-        let mut tooltip = format!(
-            "agy_meter · {} ({})\n{}: {t5} | {}: {tw}",
-            vs.account.email,
-            vs.account.tier_display(),
-            tr("window_5h"),
-            tr("window_weekly"),
-        );
-        if let Some(b) = b5 {
-            if !b.disabled {
-                if let Some(rt) = b.reset_ts {
-                    tooltip.push_str(&format!(
-                        "\n5h: {}",
-                        format_absolute_time(rt, vs.now_ts, true, None)
-                    ));
-                }
-            }
-        }
-        tray.update_status(raw5, &vs.account.color_hex, &tooltip, dis5);
     }
 
     fn handle_edge_resize(&self, ctx: &Context, full_rect: Rect) {
@@ -881,7 +843,26 @@ impl MeterApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(12.0); // space for diagonal resize grip ticks
                 let enabled_any = self.config.warmup_enabled_groups.values().any(|v| *v);
-                let auto_lbl = if enabled_any {
+                let empty_stats = BTreeMap::new();
+                let burn_stats_ref = self
+                    .view
+                    .as_ref()
+                    .map(|v| &v.burn_stats_by_group)
+                    .unwrap_or(&empty_stats);
+                let auto_lbl = if !enabled_any {
+                    tr("auto_off").to_string()
+                } else if self.config.effective_warmup_mode() == "target_reset" {
+                    if let Some(ref plan) = self.view.as_ref().and_then(|v| v.optimization_plan.as_ref()) {
+                        let clk = local_datetime(plan.target_reset_ts).format("%H:%M").to_string();
+                        tr_fmt("auto_opt_footer", &[("clock", &clk)])
+                    } else {
+                        let start = format!(
+                            "{:02}:{:02}",
+                            self.config.work_start_hour, self.config.work_start_minute
+                        );
+                        tr_fmt("auto_opt_footer", &[("clock", &start)])
+                    }
+                } else {
                     let hrs = if self.config.warmup_active_hours_enabled {
                         format!(
                             "{:02}-{:02}",
@@ -891,8 +872,6 @@ impl MeterApp {
                         tr("auto_24h").to_string()
                     };
                     tr_fmt("auto_on", &[("hrs", &hrs)])
-                } else {
-                    tr("auto_off").to_string()
                 };
 
                 let mut models = BTreeMap::new();
@@ -904,11 +883,9 @@ impl MeterApp {
                     describe_warmup_preview(
                         &self.config.warmup_enabled_groups,
                         &models,
-                        self.config.warmup_on_idle_100,
-                        self.config.warmup_active_hours_enabled,
-                        self.config.warmup_start_hour,
-                        self.config.warmup_end_hour,
+                        &self.config,
                         self.view.as_ref().and_then(|v| v.snapshot.as_ref()),
+                        burn_stats_ref,
                         now_ts,
                     ),
                     tr("auto_tip_suffix"),
@@ -1058,7 +1035,9 @@ impl eframe::App for MeterApp {
                 let _ = h.join();
             }
             self.db.flush();
-            self.tray.take();
+            if let Some(t) = self.tray.take() {
+                t.shutdown();
+            }
         }
     }
 }

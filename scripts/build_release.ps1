@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-$Version = "0.3.0"
+$Version = "0.3.1"
 $DistDir = Join-Path $Root "dist\agy_meter"
 $ZipPath = Join-Path $Root "dist\agy_meter-v$Version-win64.zip"
 $TargetExe = Join-Path $Root "target\release\agy_meter.exe"

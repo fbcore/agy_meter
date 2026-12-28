@@ -100,6 +100,12 @@ pub struct AppConfig {
     pub warmup_enabled_groups: BTreeMap<String, bool>,
     pub warmup_models: BTreeMap<String, Vec<String>>,
     pub warmup_on_idle_100: bool,
+    pub warmup_mode: String, // "after_reset" | "idle_100" | "target_reset"
+    pub work_start_hour: i32,
+    pub work_start_minute: i32,
+    pub work_duration_hours: f64,
+    pub optimize_use_burn_rate: bool,
+    pub optimize_safety_margin_pct: f64,
     pub warmup_active_hours_enabled: bool,
     pub warmup_start_hour: i32,
     pub warmup_end_hour: i32,
@@ -128,6 +134,12 @@ impl Default for AppConfig {
             warmup_enabled_groups: default_warmup_groups(),
             warmup_models: default_warmup_models(),
             warmup_on_idle_100: false,
+            warmup_mode: "after_reset".to_string(),
+            work_start_hour: 9,
+            work_start_minute: 0,
+            work_duration_hours: 8.0,
+            optimize_use_burn_rate: true,
+            optimize_safety_margin_pct: 85.0,
             warmup_active_hours_enabled: true,
             warmup_start_hour: 7,
             warmup_end_hour: 23,
@@ -150,6 +162,22 @@ impl AppConfig {
         self.warmup_start_hour = self.warmup_start_hour.clamp(0, 23);
         self.warmup_end_hour = self.warmup_end_hour.clamp(0, 24);
         self.warmup_cooldown_min = self.warmup_cooldown_min.clamp(5, 240);
+        if !matches!(
+            self.warmup_mode.as_str(),
+            "after_reset" | "idle_100" | "target_reset"
+        ) {
+            self.warmup_mode = if self.warmup_on_idle_100 {
+                "idle_100"
+            } else {
+                "after_reset"
+            }
+            .to_string();
+        }
+        self.warmup_on_idle_100 = self.warmup_mode == "idle_100";
+        self.work_start_hour = self.work_start_hour.clamp(0, 23);
+        self.work_start_minute = self.work_start_minute.clamp(0, 59);
+        self.work_duration_hours = self.work_duration_hours.clamp(2.0, 12.0);
+        self.optimize_safety_margin_pct = self.optimize_safety_margin_pct.clamp(50.0, 95.0);
 
         if self.selected_window != "5h" && self.selected_window != "weekly" {
             self.selected_window = "5h".to_string();
@@ -206,6 +234,16 @@ impl AppConfig {
             .unwrap_or(false)
     }
 
+    pub fn effective_warmup_mode(&self) -> &str {
+        match self.warmup_mode.as_str() {
+            "target_reset" => "target_reset",
+            "idle_100" => "idle_100",
+            "after_reset" => "after_reset",
+            _ if self.warmup_on_idle_100 => "idle_100",
+            _ => "after_reset",
+        }
+    }
+
     pub fn load() -> Self {
         Self::load_from(&get_config_path())
     }
@@ -216,6 +254,16 @@ impl AppConfig {
         }
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+                // Migrate legacy config files that only had warmup_on_idle_100.
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if val.get("warmup_mode").is_none() {
+                        cfg.warmup_mode = if cfg.warmup_on_idle_100 {
+                            "idle_100".to_string()
+                        } else {
+                            "after_reset".to_string()
+                        };
+                    }
+                }
                 cfg.clamp();
                 return cfg;
             }

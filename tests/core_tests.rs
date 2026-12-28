@@ -5,15 +5,18 @@ use chrono::{Local, TimeZone};
 use tempfile::tempdir;
 
 use agy_meter::analytics::burn_rate::{
-    build_account_series, build_five_hour_bands, detect_reset_cycles, detect_reset_event,
-    detect_usable_recovery, estimate_5h_to_weekly_ratio, estimate_burn_rate,
-    DEFAULT_5H_TO_WEEKLY_RATIO, DEFAULT_EARLY_RESET_TOLERANCE_SEC, DEFAULT_MIN_RESET_JUMP_RAW_PCT,
+    build_account_series, build_five_hour_bands, compute_active_burn_stats, detect_reset_cycles,
+    detect_reset_event, detect_usable_recovery, estimate_5h_to_weekly_ratio, estimate_burn_rate,
+    ActiveBurnStats, DEFAULT_5H_TO_WEEKLY_RATIO, DEFAULT_EARLY_RESET_TOLERANCE_SEC,
+    DEFAULT_MIN_RESET_JUMP_RAW_PCT,
 };
 use agy_meter::cli::account_watcher::{AccountWatcher, LoginStatusResult};
 use agy_meter::cli::parser::{
     parse_acp_usage_markdown, parse_cli_usage_json, parse_email_from_acp_log, parse_login_status,
 };
-use agy_meter::cli::warmup_manager::{describe_warmup_preview, evaluate_candidates};
+use agy_meter::cli::warmup_manager::{
+    compute_reset_optimization_plan, describe_warmup_preview, evaluate_candidates, AlignmentStatus,
+};
 use agy_meter::config::{get_empty_cwd, AppConfig, GROUP_CLAUDE, GROUP_GEMINI};
 use agy_meter::i18n::{format_reset_label, resolve_language, set_language, Lang};
 use agy_meter::storage::db::UsageDatabase;
@@ -380,6 +383,7 @@ fn test_warmup_triggers_and_guards() {
         &cfg,
         &db,
         &BTreeSet::new(),
+        &BTreeMap::new(),
     );
     assert_eq!(cands.len(), 1);
     assert_eq!(cands[0].reason, "scheduled_reset");
@@ -405,6 +409,7 @@ fn test_warmup_triggers_and_guards() {
         &cfg,
         &db,
         &BTreeSet::new(),
+        &BTreeMap::new(),
     );
     assert!(cands2.is_empty());
 }
@@ -474,7 +479,7 @@ fn test_config_python_json_compat_and_i18n() {
     assert_eq!(cfg.font_scale, 1.40);
     assert!(cfg.start_with_windows);
     assert_eq!(cfg.language, "ko");
-    assert_eq!(cfg.window_geometry.unwrap().x, 100);
+    assert_eq!(cfg.window_geometry.as_ref().unwrap().x, 100);
 
     assert_eq!(resolve_language("en"), Lang::En);
     assert_eq!(resolve_language("ko"), Lang::Ko);
@@ -487,9 +492,238 @@ fn test_config_python_json_compat_and_i18n() {
 
     let mut en_groups = BTreeMap::new();
     en_groups.insert(GROUP_GEMINI.to_string(), false);
-    let pv = describe_warmup_preview(&en_groups, &BTreeMap::new(), false, true, 7, 23, None, now_ts);
+    let pv = describe_warmup_preview(&en_groups, &BTreeMap::new(), &cfg, None, &BTreeMap::new(), now_ts);
     assert!(pv.contains("꺼져"));
 
     let cwd = get_empty_cwd();
     assert!(Path::new(&cwd).exists());
+}
+
+#[test]
+fn test_compute_active_burn_stats_filters_idle_and_resets() {
+    let t0 = 1_700_000_000.0;
+    let mut samples = Vec::new();
+    // Session 1: 1h burning 30%/h (100 -> 70 in 6 steps of 10m)
+    for i in 0..=6 {
+        samples.push(make_sample(
+            t0 + (i as f64) * 600.0,
+            "a@x.com",
+            GROUP_GEMINI,
+            "5h",
+            100.0 - (i as f64) * 5.0,
+            1.0,
+            None,
+            false,
+        ));
+    }
+    // 2h idle flat at 70%
+    for i in 1..=6 {
+        samples.push(make_sample(
+            t0 + 3600.0 + (i as f64) * 1200.0,
+            "a@x.com",
+            GROUP_GEMINI,
+            "5h",
+            70.0,
+            1.0,
+            None,
+            false,
+        ));
+    }
+    // Reset jump back to 100% + Session 2: 30m burning 20%/h (100 -> 90 in 3 steps of 10m)
+    let t2 = t0 + 14_400.0;
+    for i in 0..=3 {
+        samples.push(make_sample(
+            t2 + (i as f64) * 600.0,
+            "a@x.com",
+            GROUP_GEMINI,
+            "5h",
+            100.0 - (i as f64) * (10.0 / 3.0),
+            1.0,
+            None,
+            false,
+        ));
+    }
+
+    let stats = compute_active_burn_stats(&samples).expect("should compute stats");
+    assert_eq!(stats.session_count, 2);
+    // Total drop = 30 + 10 = 40%, total active = 1.0 + 0.5 = 1.5h -> 26.67%/h
+    assert!((stats.avg_raw_pct_per_hour - 26.6667).abs() < 0.2);
+    assert!((stats.total_active_hours - 1.5).abs() < 0.05);
+
+    // Insufficient data returns None
+    let tiny = vec![make_sample(t0, "a@x.com", GROUP_GEMINI, "5h", 100.0, 1.0, None, false)];
+    assert!(compute_active_burn_stats(&tiny).is_none());
+}
+
+#[test]
+fn test_reset_optimization_plan_midpoint_burn_and_night_shift() {
+    let mut cfg = AppConfig::default();
+    cfg.warmup_mode = "target_reset".to_string();
+    cfg.work_start_hour = 9;
+    cfg.work_start_minute = 0;
+    cfg.work_duration_hours = 8.0;
+    cfg.optimize_use_burn_rate = true;
+    cfg.optimize_safety_margin_pct = 85.0;
+
+    let morning_8 = Local.with_ymd_and_hms(2026, 12, 28, 8, 0, 0).unwrap().timestamp() as f64;
+    let work_9 = Local.with_ymd_and_hms(2026, 12, 28, 9, 0, 0).unwrap().timestamp() as f64;
+
+    // 1. No burn stats -> pure midpoint (9:00 + 4h = 13:00, fire 08:00)
+    let plan_mid = compute_reset_optimization_plan(&cfg, morning_8, None, None);
+    assert!((plan_mid.target_reset_ts - (work_9 + 4.0 * 3600.0)).abs() < 1.0);
+    assert!((plan_mid.fire_ts - morning_8).abs() < 1.0);
+    assert!(matches!(plan_mid.alignment_status, AlignmentStatus::ReadyToFireNow { .. }));
+
+    // 2. Fast burn (30%/h, 85% safe = 2.833h < 4h midpoint) -> pulls reset earlier!
+    let fast = ActiveBurnStats {
+        avg_raw_pct_per_hour: 30.0,
+        total_active_hours: 3.0,
+        session_count: 3,
+    };
+    let plan_fast = compute_reset_optimization_plan(&cfg, morning_8, Some(fast), None);
+    assert!((plan_fast.target_offset_hours - (85.0 / 30.0)).abs() < 0.01);
+    assert!(plan_fast.target_reset_ts < plan_mid.target_reset_ts);
+    assert!(plan_fast.used_burn_rate);
+
+    // 3. Slow burn (10%/h, 85% safe = 8.5h -> clamped 4.5h > 4h midpoint) -> stays at midpoint
+    let slow = ActiveBurnStats {
+        avg_raw_pct_per_hour: 10.0,
+        total_active_hours: 4.0,
+        session_count: 2,
+    };
+    let plan_slow = compute_reset_optimization_plan(&cfg, morning_8, Some(slow), None);
+    assert!((plan_slow.target_offset_hours - 4.0).abs() < 0.01);
+
+    // 4. Night shift (22:00, 8h -> ends 06:00 next day, midpoint 02:00, fire 21:00)
+    cfg.work_start_hour = 22;
+    cfg.work_start_minute = 0;
+    cfg.optimize_use_burn_rate = false;
+    let night_23 = Local.with_ymd_and_hms(2026, 12, 28, 23, 0, 0).unwrap().timestamp() as f64;
+    let plan_night = compute_reset_optimization_plan(&cfg, night_23, None, None);
+    let expected_end = Local.with_ymd_and_hms(2026, 12, 29, 6, 0, 0).unwrap().timestamp() as f64;
+    let expected_target = Local.with_ymd_and_hms(2026, 12, 29, 2, 0, 0).unwrap().timestamp() as f64;
+    let expected_fire = Local.with_ymd_and_hms(2026, 12, 28, 21, 0, 0).unwrap().timestamp() as f64;
+    assert!((plan_night.work_end_ts - expected_end).abs() < 1.0);
+    assert!((plan_night.target_reset_ts - expected_target).abs() < 1.0);
+    assert!((plan_night.fire_ts - expected_fire).abs() < 1.0);
+}
+
+#[test]
+fn test_target_reset_evaluate_candidates_and_legacy_config_migration() {
+    let dir = tempdir().unwrap();
+    let db = UsageDatabase::open(&dir.path().join("usage.db")).unwrap();
+
+    // Legacy config migration (warmup_on_idle_100: true, no warmup_mode)
+    let legacy_path = dir.path().join("config.json");
+    std::fs::write(&legacy_path, r#"{"warmup_on_idle_100": true}"#).unwrap();
+    let migrated = AppConfig::load_from(&legacy_path);
+    assert_eq!(migrated.effective_warmup_mode(), "idle_100");
+
+    let mut cfg = AppConfig::default();
+    cfg.warmup_mode = "target_reset".to_string();
+    cfg.work_start_hour = 9;
+    cfg.work_start_minute = 0;
+    cfg.work_duration_hours = 8.0;
+    cfg.optimize_use_burn_rate = true;
+    cfg.optimize_safety_margin_pct = 85.0;
+    // Deliberately narrow active hours to prove target_reset bypasses them
+    cfg.warmup_active_hours_enabled = true;
+    cfg.warmup_start_hour = 10;
+    cfg.warmup_end_hour = 18;
+
+    let mut stats_map = BTreeMap::new();
+    stats_map.insert(
+        GROUP_GEMINI.to_string(),
+        Some(ActiveBurnStats {
+            avg_raw_pct_per_hour: 30.0,
+            total_active_hours: 3.0,
+            session_count: 3,
+        }),
+    );
+
+    let buckets = vec![
+        BucketReading {
+            model_group: GROUP_GEMINI.to_string(),
+            bucket_window: "5h".to_string(),
+            raw_remaining_pct: 100.0,
+            reset_ts: None,
+            disabled: false,
+            raw_description: String::new(),
+        },
+        BucketReading {
+            model_group: GROUP_GEMINI.to_string(),
+            bucket_window: "weekly".to_string(),
+            raw_remaining_pct: 80.0,
+            reset_ts: None,
+            disabled: false,
+            raw_description: String::new(),
+        },
+    ];
+
+    // Before fire_ts (target = 09:00 + 2:50 = 11:50 -> fire = 06:50). At 06:30 -> hold off!
+    let t_before = Local.with_ymd_and_hms(2026, 12, 28, 6, 30, 0).unwrap().timestamp() as f64;
+    let c_before = evaluate_candidates(
+        "a@x.com",
+        &buckets,
+        &BTreeMap::new(),
+        t_before,
+        &cfg,
+        &db,
+        &BTreeSet::new(),
+        &stats_map,
+    );
+    assert!(c_before.is_empty());
+
+    // At 06:55 (outside 10..18 active hours, but past 06:50 fire_ts) -> fires!
+    let t_fire = Local.with_ymd_and_hms(2026, 12, 28, 6, 55, 0).unwrap().timestamp() as f64;
+    let c_fire = evaluate_candidates(
+        "a@x.com",
+        &buckets,
+        &BTreeMap::new(),
+        t_fire,
+        &cfg,
+        &db,
+        &BTreeSet::new(),
+        &stats_map,
+    );
+    assert_eq!(c_fire.len(), 1);
+    assert_eq!(c_fire[0].reason, "target_optimize");
+
+    // Idempotent for same workday
+    db.record_warmup_event(&WarmupRecord {
+        id: None,
+        ts: t_fire,
+        account_email: "a@x.com".to_string(),
+        model_group: GROUP_GEMINI.to_string(),
+        reset_cycle_key: Some(c_fire[0].reset_cycle_key.clone()),
+        model_used: "gemini-4-hydrogen".to_string(),
+        status: "success".to_string(),
+        detail: "ok".to_string(),
+    })
+    .unwrap();
+    let c_dup = evaluate_candidates(
+        "a@x.com",
+        &buckets,
+        &BTreeMap::new(),
+        t_fire + 1800.0,
+        &cfg,
+        &db,
+        &BTreeSet::new(),
+        &stats_map,
+    );
+    assert!(c_dup.is_empty());
+
+    // Late evening after work_end - 1.5h (16:00) -> holds off overnight for tomorrow's alignment
+    let t_late = Local.with_ymd_and_hms(2026, 12, 28, 16, 0, 0).unwrap().timestamp() as f64;
+    let c_late = evaluate_candidates(
+        "a@x.com",
+        &buckets,
+        &BTreeMap::new(),
+        t_late,
+        &cfg,
+        &db,
+        &BTreeSet::new(),
+        &stats_map,
+    );
+    assert!(c_late.is_empty());
 }

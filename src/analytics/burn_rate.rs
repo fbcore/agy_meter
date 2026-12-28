@@ -620,3 +620,87 @@ pub fn build_five_hour_bands(
 
     bands
 }
+
+/// Historical average active 5-hour burn rate derived from active working stretches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveBurnStats {
+    pub avg_raw_pct_per_hour: f64,
+    pub total_active_hours: f64,
+    pub session_count: usize,
+}
+
+/// Compute average active raw %/hour across contiguous active stretches in 5h samples.
+///
+/// Ignores idle gaps (>20 min without drop) and splits cleanly across reset boundaries.
+/// Returns None if accumulated active time < 0.25h or total drop < 5.0%.
+pub fn compute_active_burn_stats(samples: &[BucketSample]) -> Option<ActiveBurnStats> {
+    let valid: Vec<BucketSample> = samples.iter().filter(|s| !s.disabled).cloned().collect();
+    if valid.len() < 2 {
+        return None;
+    }
+
+    let cycles = detect_reset_cycles(&valid);
+    let mut tot_dp = 0.0_f64;
+    let mut tot_hr = 0.0_f64;
+    let mut sessions = 0usize;
+
+    for cyc in cycles {
+        if cyc.len() < 2 {
+            continue;
+        }
+        let mut cur_start: Option<(f64, f64)> = None;
+        let mut cur_end: Option<(f64, f64)> = None;
+        let mut prev_ts = cyc[0].ts;
+        let mut prev_p = cyc[0].raw_remaining_pct;
+
+        let mut flush = |start: &mut Option<(f64, f64)>, end: &mut Option<(f64, f64)>| {
+            if let (Some((t0, p0)), Some((t1, p1))) = (*start, *end) {
+                let dur_h = (t1 - t0) / 3600.0;
+                let dp = p0 - p1;
+                if dur_h >= 0.08 && dp >= 2.0 {
+                    tot_dp += dp;
+                    tot_hr += dur_h;
+                    sessions += 1;
+                }
+            }
+            *start = None;
+            *end = None;
+        };
+
+        for s in cyc.iter().skip(1) {
+            let dt = s.ts - prev_ts;
+            let dp = prev_p - s.raw_remaining_pct;
+            if dp > 0.0 && dt <= 1800.0 {
+                match cur_end {
+                    None => {
+                        cur_start = Some((prev_ts, prev_p));
+                        cur_end = Some((s.ts, s.raw_remaining_pct));
+                    }
+                    Some((end_ts, _)) if (s.ts - end_ts) <= 1200.0 => {
+                        cur_end = Some((s.ts, s.raw_remaining_pct));
+                    }
+                    Some(_) => {
+                        flush(&mut cur_start, &mut cur_end);
+                        cur_start = Some((prev_ts, prev_p));
+                        cur_end = Some((s.ts, s.raw_remaining_pct));
+                    }
+                }
+            } else if dp < -2.0 {
+                flush(&mut cur_start, &mut cur_end);
+            }
+            prev_ts = s.ts;
+            prev_p = s.raw_remaining_pct;
+        }
+        flush(&mut cur_start, &mut cur_end);
+    }
+
+    if tot_hr < 0.25 || tot_dp < 5.0 {
+        return None;
+    }
+
+    Some(ActiveBurnStats {
+        avg_raw_pct_per_hour: (tot_dp / tot_hr).clamp(2.0, 200.0),
+        total_active_hours: tot_hr,
+        session_count: sessions,
+    })
+}
