@@ -1,9 +1,9 @@
-.build-venv/
-build/
+/target/
 dist/
 dist_*/
+build/
+.build-venv/
 __pycache__/
 .pytest_cache/
 *.pyc
 *.pyo
-*.spec.bak
